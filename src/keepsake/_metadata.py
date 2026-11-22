@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from datetime import datetime, timedelta
@@ -70,6 +71,59 @@ def extract_photo_record(
         height=height,
         sharpness=round(sharpness, 2),
         dhash=dhash,
+    )
+
+
+def extract_video_record(
+    path: str | Path,
+    camera_time_offsets_hours: dict[str, float] | None = None,
+    *,
+    clip_start_sec: float | None = None,
+    clip_end_sec: float | None = None,
+) -> PhotoRecord:
+    """Inspect a short video file via ffprobe and return its normalized PhotoRecord."""
+    file_path = Path(path).resolve()
+    meta = _probe_video_metadata(file_path)
+
+    make = _clean_str(meta.get("make"))
+    model = _clean_str(meta.get("model"))
+    raw_dt: datetime | None = meta.get("datetime")
+    dt_source: str = meta.get("datetime_source", "none")
+
+    if raw_dt is None:
+        try:
+            raw_dt = datetime.fromtimestamp(file_path.stat().st_mtime)
+            dt_source = "file:mtime"
+        except OSError:
+            raw_dt = None
+            dt_source = "none"
+
+    if raw_dt is not None and camera_time_offsets_hours:
+        offset_h = _match_camera_offset(make, model, camera_time_offsets_hours)
+        if offset_h:
+            raw_dt = raw_dt + timedelta(hours=offset_h)
+
+    duration = meta.get("duration")
+    src_dur = round(float(duration), 3) if duration is not None and duration > 0 else None
+
+    return PhotoRecord(
+        path=str(file_path),
+        timestamp=raw_dt.isoformat() if raw_dt else None,
+        timestamp_source=dt_source,
+        latitude=meta.get("latitude"),
+        longitude=meta.get("longitude"),
+        camera_make=make,
+        camera_model=model,
+        width=int(meta.get("width") or 0),
+        height=int(meta.get("height") or 0),
+        sharpness=0.0,
+        dhash="",
+        selected_for_mosaic=False,
+        selected_for_video=src_dur is not None and src_dur > 0.1,
+        media_type="video",
+        source_duration_sec=src_dur,
+        clip_start_sec=clip_start_sec,
+        clip_end_sec=clip_end_sec,
     )
 
 
@@ -250,3 +304,140 @@ def _clean_str(val: Any) -> str | None:
         return None
     text = str(val).replace("\x00", "").strip()
     return text or None
+
+
+_ISO6709_RE = re.compile(r"([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)")
+
+
+def _probe_video_metadata(path: Path) -> dict[str, Any]:
+    """Read video dimensions, duration, creation timestamp, GPS, and camera via ffprobe."""
+    if not shutil.which("ffprobe"):
+        logger.warning("ffprobe not found; skipping video metadata for %s", path)
+        return {}
+
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_format",
+        "-show_streams",
+        "-of",
+        "json",
+        str(path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if res.returncode != 0 or not res.stdout.strip():
+        logger.warning("ffprobe failed for video %s: %s", path, res.stderr.strip()[-200:])
+        return {}
+
+    try:
+        payload = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return {}
+
+    streams = payload.get("streams") or []
+    vstream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    if vstream is None:
+        return {}
+
+    width = int(vstream.get("width") or 0)
+    height = int(vstream.get("height") or 0)
+
+    # Check rotation tag or display matrix side data (vertical phone recordings)
+    rotation = 0
+    vtags = {str(k).lower(): v for k, v in (vstream.get("tags") or {}).items()}
+    if "rotate" in vtags:
+        try:
+            rotation = int(round(float(vtags["rotate"])))
+        except (TypeError, ValueError):
+            rotation = 0
+    if rotation == 0:
+        for side in vstream.get("side_data_list") or []:
+            if "rotation" in side:
+                try:
+                    rotation = int(round(float(side["rotation"])))
+                    break
+                except (TypeError, ValueError):
+                    pass
+    if abs(rotation) % 180 == 90:
+        width, height = height, width
+
+    fmt = payload.get("format") or {}
+    ftags = {str(k).lower(): v for k, v in (fmt.get("tags") or {}).items()}
+    tags = {**vtags, **ftags}
+
+    duration: float | None = None
+    for raw_dur in (fmt.get("duration"), vstream.get("duration")):
+        if raw_dur is not None:
+            try:
+                val = float(raw_dur)
+                if val > 0:
+                    duration = val
+                    break
+            except (TypeError, ValueError):
+                pass
+
+    dt: datetime | None = None
+    dt_source = "none"
+    for key, src_label in (
+        ("com.apple.quicktime.creationdate", "video:quicktime.creationdate"),
+        ("creation_time", "video:creation_time"),
+    ):
+        parsed = _parse_iso_video_datetime(tags.get(key))
+        if parsed is not None:
+            dt = parsed
+            dt_source = src_label
+            break
+
+    lat: float | None = None
+    lon: float | None = None
+    for loc_key in ("com.apple.quicktime.location.iso6709", "location", "location-eng"):
+        coords = _parse_iso6709_location(tags.get(loc_key))
+        if coords is not None:
+            lat, lon = coords
+            break
+
+    make = tags.get("com.apple.quicktime.make") or tags.get("make")
+    model = tags.get("com.apple.quicktime.model") or tags.get("model")
+
+    return {
+        "width": width,
+        "height": height,
+        "duration": duration,
+        "datetime": dt,
+        "datetime_source": dt_source,
+        "latitude": lat,
+        "longitude": lon,
+        "make": make,
+        "model": model,
+    }
+
+
+def _parse_iso_video_datetime(value: Any) -> datetime | None:
+    if not value or not isinstance(value, str):
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    # Strip timezone so naive timestamps sort/compare cleanly with EXIF photo datetimes
+    return parsed.replace(tzinfo=None)
+
+
+def _parse_iso6709_location(value: Any) -> tuple[float, float] | None:
+    if not value or not isinstance(value, str):
+        return None
+    match = _ISO6709_RE.match(value.strip())
+    if not match:
+        return None
+    try:
+        lat = round(float(match.group(1)), 6)
+        lon = round(float(match.group(2)), 6)
+    except ValueError:
+        return None
+    if -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0:
+        return lat, lon
+    return None

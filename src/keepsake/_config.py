@@ -49,11 +49,25 @@ DEFAULT_EXTENSIONS: tuple[str, ...] = (
 )
 
 
+DEFAULT_VIDEO_EXTENSIONS: tuple[str, ...] = (
+    ".mp4",
+    ".mov",
+    ".m4v",
+    ".mkv",
+    ".webm",
+)
+
+
 @dataclass(slots=True)
 class IngestConfig:
     """Settings for scanning, time-offset calibration, and deduplication."""
 
     extensions: tuple[str, ...] = DEFAULT_EXTENSIONS
+    video_extensions: tuple[str, ...] = DEFAULT_VIDEO_EXTENSIONS
+    include_videos: bool = False  # Also scan `photos_dir` for short video clips
+    skip_live_photo_videos: bool = True  # Skip companion .mov matching a photo stem in same folder
+    max_source_video_sec: float = 30.0  # Max source video duration to accept (0.0 = no limit)
+    trim_long_videos: bool = False  # If True, auto-trim videos exceeding max_source_video_sec
     camera_time_offsets_hours: dict[str, float] = field(default_factory=dict)
     dedup_hash_distance: int = 6
     min_sharpness: float = 15.0
@@ -114,6 +128,8 @@ class VideoConfig:
     auto_climax: bool = False
     climax_duration_sec: float = 40.0
     zoom_strength: float = 0.08
+    min_video_clip_sec: float = 1.5
+    max_video_clip_sec: float = 4.5
     batch_size: int = 8
     render_workers: int = 0  # 0 = auto parallel clip workers (up to 4); 1 = sequential
 
@@ -182,10 +198,30 @@ class AudioClipConfig:
 
 
 @dataclass(slots=True)
+class VideoClipConfig:
+    """Structured short video clip entry with optional trim window."""
+
+    path: str
+    start: str | float | None = None
+    end: str | float | None = None
+
+
+@dataclass(slots=True)
+class VideoClipSpec:
+    """Resolved short video clip specification with numeric trim seconds."""
+
+    path: Path
+    start_sec: float | None = None
+    end_sec: float | None = None
+
+
+@dataclass(slots=True)
 class ProjectPathsConfig:
     """Configurable input/output paths so runs can be driven solely from a TOML file."""
 
     photos_dir: str | None = None
+    videos_dir: str | None = None
+    video_clips: tuple[VideoClipConfig, ...] = ()
     target_image: str | None = None
     out_dir: str = "output"
     manifest: str | None = None
@@ -198,6 +234,23 @@ class ProjectPathsConfig:
         """Resolve non-empty relative path fields against a config file's directory."""
         if self.photos_dir:
             self.photos_dir = str(_resolve_path(self.photos_dir, base_dir))
+        if self.videos_dir:
+            self.videos_dir = str(_resolve_path(self.videos_dir, base_dir))
+        for vclip in self.video_clips:
+            raw_vclip = Path(vclip.path).expanduser()
+            if not raw_vclip.is_absolute():
+                candidate_in_base = (base_dir / raw_vclip).resolve()
+                if not candidate_in_base.exists():
+                    for fallback_dir in (self.videos_dir, self.photos_dir):
+                        if fallback_dir:
+                            cand = (Path(fallback_dir) / raw_vclip).resolve()
+                            if cand.exists():
+                                vclip.path = str(cand)
+                                break
+                    else:
+                        vclip.path = str(candidate_in_base)
+                    continue
+            vclip.path = str(_resolve_path(vclip.path, base_dir))
         if self.target_image:
             self.target_image = str(_resolve_path(self.target_image, base_dir))
         if self.out_dir:
@@ -234,6 +287,17 @@ class ProjectPathsConfig:
         if self.mosaic_image:
             return Path(self.mosaic_image)
         return Path(self.out_dir) / "mosaic.jpg"
+
+    def resolved_video_clip_specs(self) -> list[VideoClipSpec]:
+        """Return structured VideoClipSpec overrides from `[[project.video_clips]]`."""
+        return [
+            VideoClipSpec(
+                path=Path(clip.path),
+                start_sec=parse_timestamp_sec(clip.start),
+                end_sec=parse_timestamp_sec(clip.end),
+            )
+            for clip in self.video_clips
+        ]
 
     def resolved_audio_specs(self) -> list[AudioTrackSpec]:
         """Return structured AudioTrackSpec list from `audio_dir`, `audio_clips`, or `audio_tracks`."""
@@ -321,9 +385,15 @@ def _build_section(
             stacklevel=3,
         )
     filtered = {k: v for k, v in data.items() if k in valid_names}
-    for tuple_key in ("extensions", "audio_tracks"):
+    for tuple_key in ("extensions", "video_extensions", "audio_tracks"):
         if tuple_key in filtered and isinstance(filtered[tuple_key], list):
             filtered[tuple_key] = tuple(filtered[tuple_key])
+    if "video_clips" in filtered and isinstance(filtered["video_clips"], list):
+        filtered["video_clips"] = tuple(
+            _build_section(VideoClipConfig, item, section_name="project.video_clips")
+            for item in filtered["video_clips"]
+            if isinstance(item, dict)
+        )
     if "audio_clips" in filtered and isinstance(filtered["audio_clips"], list):
         filtered["audio_clips"] = tuple(
             _build_section(AudioClipConfig, item, section_name="project.audio_clips")

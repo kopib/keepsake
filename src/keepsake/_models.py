@@ -33,6 +33,10 @@ class PhotoRecord:
     transition_sec: float | None = None
     pacing_reason: str | None = None
     audio_energy: float | None = None
+    media_type: str = "photo"
+    source_duration_sec: float | None = None
+    clip_start_sec: float | None = None
+    clip_end_sec: float | None = None
 
     @property
     def parsed_timestamp(self) -> datetime | None:
@@ -43,6 +47,10 @@ class PhotoRecord:
     @property
     def is_portrait(self) -> bool:
         return self.height > self.width
+
+    @property
+    def is_video(self) -> bool:
+        return self.media_type == "video"
 
 
 @dataclass(slots=True)

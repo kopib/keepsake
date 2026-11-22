@@ -14,7 +14,7 @@ from keepsake._models import Manifest, PhotoRecord
 
 @dataclass(slots=True)
 class PlannedClip:
-    """Pacing assignment for a single photo in the video timeline."""
+    """Pacing assignment for a single photo or short video in the timeline."""
 
     photo: PhotoRecord
     duration_sec: float
@@ -23,11 +23,12 @@ class PlannedClip:
     reason: str
     start_time_sec: float
     energy: float = 0.5
+    clip_start_sec: float = 0.0
 
 
 @dataclass(slots=True)
 class PacingPlan:
-    """Full variable-pacing timeline across selected photos."""
+    """Full variable-pacing timeline across selected photos and short videos."""
 
     clips: list[PlannedClip]
     total_photo_span_sec: float
@@ -37,6 +38,7 @@ class PacingPlan:
     min_clip_sec: float
     max_clip_sec: float
     avg_clip_sec: float
+    video_count: int = 0
 
 
 @dataclass(slots=True)
@@ -92,6 +94,7 @@ def plan_video_pacing(
 
     raw_durations: list[float] = []
     raw_transitions: list[float] = []
+    raw_clip_starts: list[float] = []
     roles: list[str] = []
     reasons: list[str] = []
     energies: list[float] = []
@@ -107,6 +110,23 @@ def plan_video_pacing(
         raw_energy = _sample_energy(timeline, t, progress)
         rel_energy = _normalize_energy(raw_energy, e_lo, e_hi)
         beat_density = _local_beat_density(beats, t)
+
+        if ctx.photo.is_video:
+            clip_start, dur, trans, v_reason = _plan_video_clip_window(
+                ctx.photo,
+                config,
+                fps=fps,
+                t=t,
+                beats=beats,
+            )
+            raw_clip_starts.append(clip_start)
+            raw_durations.append(dur)
+            raw_transitions.append(trans)
+            roles.append("video")
+            energies.append(rel_energy)
+            reasons.append(v_reason)
+            t += max(0.1, dur - (trans if idx < n - 1 else 0.0))
+            continue
 
         role, dur, trans, mode_tag = _assign_slot(
             ctx,
@@ -127,6 +147,7 @@ def plan_video_pacing(
         else:
             trans = round(min(trans, dur * 0.38), 3)
 
+        raw_clip_starts.append(0.0)
         raw_durations.append(dur)
         raw_transitions.append(trans)
         roles.append(role)
@@ -139,7 +160,7 @@ def plan_video_pacing(
     # Enforce neighbor-safe transitions so ffmpeg xfade never shrinks overlaps unexpectedly
     _clamp_transitions_to_neighbors(raw_durations, raw_transitions)
 
-    # Absorb any residual drift cleanly into hero/standard clips (keeping burst cuts crisp)
+    # Absorb any residual drift cleanly into hero/standard clips (keeping burst & video clips intact)
     _rebalance_durations(
         raw_durations,
         raw_transitions,
@@ -164,6 +185,7 @@ def plan_video_pacing(
                 reason=reasons[idx],
                 start_time_sec=round(cursor, 3),
                 energy=round(energies[idx], 3),
+                clip_start_sec=raw_clip_starts[idx],
             )
         )
         cursor += max(0.1, dur - (trans if idx < n - 1 else 0.0))
@@ -185,32 +207,62 @@ def _build_uniform_plan(
     if not photos:
         raise ValueError("No photos marked with selected_for_video=True in manifest.")
 
+    fps = max(1, config.fps)
+    video_plans: dict[int, tuple[float, float, float, str]] = {}
+    video_span = 0.0
+    photo_indices: list[int] = []
+    for idx, rec in enumerate(photos):
+        if rec.is_video:
+            clip_start, v_dur, v_trans, v_reason = _plan_video_clip_window(
+                rec, config, fps=fps, t=0.0, beats=[]
+            )
+            video_plans[idx] = (clip_start, v_dur, v_trans, v_reason)
+            video_span += max(0.1, v_dur - (v_trans if idx < len(photos) - 1 else 0.0))
+        else:
+            photo_indices.append(idx)
+
     n = len(photos)
+    n_photos = len(photo_indices)
     if config.seconds_per_photo is not None:
-        dur = config.seconds_per_photo
+        photo_dur = config.seconds_per_photo
+    elif n_photos > 0:
+        overlap = max(0, n_photos - 1) * config.transition_sec
+        rem_span = max(0.5, target_span - video_span)
+        photo_dur = max(2.5, (rem_span + overlap) / n_photos)
     else:
-        overlap = max(0, n - 1) * config.transition_sec
-        dur = max(2.5, (target_span + overlap) / n)
+        photo_dur = 2.5
 
     clips: list[PlannedClip] = []
     cursor = 0.0
     for idx, rec in enumerate(photos):
-        trans = (
-            min(config.transition_sec, dur * 0.4)
-            if idx < n - 1
-            else min(config.transition_sec, dur * 0.4)
-        )
+        if idx in video_plans:
+            clip_start, v_dur, v_trans, v_reason = video_plans[idx]
+            clips.append(
+                PlannedClip(
+                    photo=rec,
+                    duration_sec=round(v_dur, 3),
+                    transition_after_sec=round(v_trans, 3),
+                    role="video",
+                    reason=v_reason,
+                    start_time_sec=round(cursor, 3),
+                    clip_start_sec=clip_start,
+                )
+            )
+            cursor += max(0.1, v_dur - (v_trans if idx < n - 1 else 0.0))
+            continue
+
+        trans = min(config.transition_sec, photo_dur * 0.4)
         clips.append(
             PlannedClip(
                 photo=rec,
-                duration_sec=round(dur, 3),
+                duration_sec=round(photo_dur, 3),
                 transition_after_sec=round(trans, 3),
                 role="standard",
                 reason="uniform pacing",
                 start_time_sec=round(cursor, 3),
             )
         )
-        cursor += max(0.1, dur - (trans if idx < n - 1 else 0.0))
+        cursor += max(0.1, photo_dur - (trans if idx < n - 1 else 0.0))
 
     if persist_to_manifest:
         _write_plan_to_manifest(manifest, clips)
@@ -225,12 +277,22 @@ def _choose_dynamic_photo_pool(
     timeline: AudioTimeline | None,
 ) -> list[PhotoRecord]:
     selected = [p for p in manifest.photos if p.selected_for_video]
-    curated = [p for p in manifest.photos if p.selected_for_mosaic]
+    curated_photos = [p for p in manifest.photos if not p.is_video and p.selected_for_mosaic]
+    selected_videos = [p for p in manifest.photos if p.is_video and p.selected_for_video]
     if not selected:
-        selected = list(curated)
+        selected = [*curated_photos, *selected_videos]
+        selected.sort(key=lambda r: (r.timestamp or "9999", r.path))
 
-    if not config.dynamic_fill_from_curated or len(curated) <= len(selected):
+    curated_total = len(curated_photos) + len(selected_videos)
+    if not config.dynamic_fill_from_curated or curated_total <= len(selected):
         return _inject_burst_sequences(manifest, selected, target_span, config)
+
+    # Subtract estimated short-video runtime so we don't over-pack photos
+    est_video_span = sum(
+        min(p.source_duration_sec or config.max_video_clip_sec, config.max_video_clip_sec)
+        for p in selected_videos
+    )
+    photo_target_span = max(2.0, target_span - est_video_span)
 
     # Estimate natural average clip duration from target_avg_clip_sec & audio energy
     mean_energy = (
@@ -243,11 +305,12 @@ def _choose_dynamic_photo_pool(
             config.target_avg_clip_sec * (1.12 - 0.25 * mean_energy),
         ),
     )
-    needed_count = round(target_span / desired_avg)
+    needed_photos = round(photo_target_span / desired_avg)
+    needed_count = needed_photos + len(selected_videos)
     if needed_count <= len(selected):
         return _inject_burst_sequences(manifest, selected, target_span, config)
 
-    target_count = min(len(curated), max(len(selected), needed_count))
+    target_count = min(curated_total, max(len(selected), needed_count))
     expanded = select_video_photos(manifest, target_count)
     return _inject_burst_sequences(manifest, expanded, target_span, config)
 
@@ -584,6 +647,55 @@ def _local_beat_density(beats: list[float], t: float, window_sec: float = 3.0) -
     return (hi - lo) / window_sec
 
 
+def _plan_video_clip_window(
+    rec: PhotoRecord,
+    config: VideoConfig,
+    *,
+    fps: int,
+    t: float,
+    beats: list[float],
+) -> tuple[float, float, float, str]:
+    """Compute (clip_start_sec, duration_sec, transition_sec, reason) for a short video clip."""
+    src_dur = float(rec.source_duration_sec or 0.0)
+    has_custom = rec.clip_start_sec is not None or rec.clip_end_sec is not None
+
+    if has_custom:
+        win_start = max(0.0, float(rec.clip_start_sec or 0.0))
+        if rec.clip_end_sec is not None:
+            win_end = (
+                min(src_dur, float(rec.clip_end_sec)) if src_dur > 0 else float(rec.clip_end_sec)
+            )
+        else:
+            win_end = src_dur
+        avail = max(0.2, win_end - win_start)
+        dur = _quantize_floor_to_frame(avail, fps)
+        reason = f"video clip (custom trim {win_start:.1f}s–{win_start + dur:.1f}s)"
+    else:
+        max_v = max(0.2, config.max_video_clip_sec)
+        min_v = min(max_v, max(0.2, config.min_video_clip_sec))
+        if src_dur <= max_v + 0.05:
+            win_start = 0.0
+            dur = _quantize_floor_to_frame(max(0.2, src_dur), fps)
+            reason = "video clip"
+        else:
+            target_dur = (
+                _snap_to_beat(t, max_v, beats, min_d=min_v, max_d=max_v) if beats else max_v
+            )
+            dur = min(src_dur, _quantize_floor_to_frame(target_dur, fps))
+            win_start = round(max(0.0, (src_dur - dur) / 2.0), 3)
+            reason = f"video clip (auto-trimmed {src_dur:.1f}s->{dur:.1f}s)"
+
+    trans = round(min(config.transition_sec, dur * 0.35), 3)
+    if trans <= 0.05:
+        trans = 0.0
+    return round(win_start, 3), dur, trans, reason
+
+
+def _quantize_floor_to_frame(duration_sec: float, fps: int) -> float:
+    frames = max(2, int(duration_sec * fps))
+    return round(frames / float(fps), 4)
+
+
 def _write_plan_to_manifest(manifest: Manifest, clips: list[PlannedClip]) -> None:
     by_path = {c.photo.path: c for c in clips}
     for rec in manifest.photos:
@@ -602,6 +714,8 @@ def _write_plan_to_manifest(manifest: Manifest, clips: list[PlannedClip]) -> Non
             rec.transition_sec = round(planned.transition_after_sec, 3)
             rec.pacing_reason = planned.reason
             rec.audio_energy = round(planned.energy, 3)
+            if rec.is_video:
+                rec.clip_start_sec = round(planned.clip_start_sec, 3)
 
 
 def _summarize_plan(clips: list[PlannedClip], *, total_span: float) -> PacingPlan:
@@ -612,6 +726,7 @@ def _summarize_plan(clips: list[PlannedClip], *, total_span: float) -> PacingPla
         burst_count=sum(1 for c in clips if c.role == "burst"),
         standard_count=sum(1 for c in clips if c.role == "standard"),
         hero_count=sum(1 for c in clips if c.role == "hero"),
+        video_count=sum(1 for c in clips if c.role == "video"),
         min_clip_sec=round(min(durs), 3) if durs else 0.0,
         max_clip_sec=round(max(durs), 3) if durs else 0.0,
         avg_clip_sec=round(sum(durs) / len(durs), 3) if durs else 0.0,

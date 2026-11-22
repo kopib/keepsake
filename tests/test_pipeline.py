@@ -1169,3 +1169,236 @@ def test_mosaic_lab_roundtrip_and_tile_color_correction(tmp_path: Path) -> None:
 
     assert errors[0.8] < errors[0.3] < errors[0.0]
     assert stds[0.3] >= stds[0.0] * 0.75
+
+
+def _make_synthetic_video(
+    path: Path,
+    *,
+    width: int,
+    height: int,
+    duration_sec: float,
+    color: str = "steelblue",
+    creation_time: str | None = None,
+    location: str | None = None,
+    with_audio: bool = False,
+) -> None:
+    import subprocess
+
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        f"color=c={color}:s={width}x{height}:d={duration_sec:.2f}:r=12",
+    ]
+    if with_audio:
+        cmd.extend(["-f", "lavfi", "-i", f"sine=frequency=440:duration={duration_sec:.2f}"])
+    cmd.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast"])
+    if with_audio:
+        cmd.extend(["-c:a", "aac", "-shortest"])
+    if creation_time:
+        cmd.extend(["-metadata", f"creation_time={creation_time}"])
+    if location:
+        cmd.extend(["-metadata", f"location={location}"])
+    cmd.append(str(path))
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr
+
+
+def test_mixed_photos_and_short_videos_separate_folder_and_trimming(tmp_path: Path) -> None:
+    import subprocess
+
+    proj_dir = tmp_path / "mixed_proj"
+    photos_dir = proj_dir / "photos"
+    videos_dir = proj_dir / "videos"
+    photos_dir.mkdir(parents=True)
+    videos_dir.mkdir(parents=True)
+
+    # 3 photos spanning 10:00, 12:00, 14:00
+    for idx, hour in enumerate((10, 12, 14)):
+        exif = _build_exif(dt_str=f"2025:07:10 {hour:02d}:00:00")
+        _make_textured_image(
+            photos_dir / f"photo_{idx}.jpg",
+            base_rgb=(80 + idx * 45, 130, 180 - idx * 25),
+            exif_bytes=exif,
+        )
+
+    # Short portrait video at 11:00 (with audio track to verify muting)
+    short_vid = videos_dir / "short_portrait.mp4"
+    _make_synthetic_video(
+        short_vid,
+        width=180,
+        height=320,
+        duration_sec=2.0,
+        color="coral",
+        creation_time="2025-07-10T11:00:00Z",
+        location="+51.1784-115.5708/",
+        with_audio=True,
+    )
+    # Long landscape video at 13:00 (exceeds max_source_video_sec=4.0)
+    long_vid = videos_dir / "long_landscape.mp4"
+    _make_synthetic_video(
+        long_vid,
+        width=320,
+        height=180,
+        duration_sec=7.0,
+        color="seagreen",
+        creation_time="2025-07-10T13:00:00Z",
+    )
+    # Long video with explicit [[project.video_clips]] custom trim window
+    custom_vid = videos_dir / "trimmed_custom.mp4"
+    _make_synthetic_video(
+        custom_vid,
+        width=320,
+        height=180,
+        duration_sec=6.0,
+        color="goldenrod",
+        creation_time="2025-07-10T13:30:00Z",
+    )
+
+    # 1. With trim_long_videos=false: long_landscape is skipped, short_portrait & trimmed_custom kept
+    toml_skip = proj_dir / "keepsake_skip.toml"
+    toml_skip.write_text(
+        "\n".join(
+            [
+                "[project]",
+                'photos_dir = "./photos"',
+                'videos_dir = "./videos"',
+                'out_dir = "./out_skip"',
+                "",
+                "[[project.video_clips]]",
+                'path = "trimmed_custom.mp4"',
+                'start = "00:01"',
+                'end = "00:03"',
+                "",
+                "[ingest]",
+                "min_sharpness = 0.0",
+                "dedup_hash_distance = -1",
+                "max_source_video_sec = 4.0",
+                "trim_long_videos = false",
+                "",
+                "[video]",
+                'resolution = "720P"',
+                "fps = 12",
+                'pacing_mode = "dynamic"',
+                "target_duration_sec = 12.0",
+                "min_video_clip_sec = 1.0",
+                "max_video_clip_sec = 2.5",
+                "include_title_cards = false",
+                "mosaic_finale_sec = 0.0",
+                'preset = "ultrafast"',
+                "crf = 28",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert cli_main(["--config", str(toml_skip), "scan"]) == 0
+    m_skip = Manifest.load(proj_dir / "out_skip" / "manifest.json")
+    by_name = {Path(p.path).name: p for p in m_skip.photos}
+
+    assert by_name["short_portrait.mp4"].is_video is True
+    assert by_name["short_portrait.mp4"].is_portrait is True
+    assert by_name["short_portrait.mp4"].selected_for_mosaic is False
+    assert by_name["short_portrait.mp4"].selected_for_video is True
+    assert by_name["short_portrait.mp4"].latitude == pytest.approx(51.1784, abs=1e-3)
+    assert by_name["short_portrait.mp4"].longitude == pytest.approx(-115.5708, abs=1e-3)
+    # Chronological order: photo_0 (10:00) -> short_portrait (11:00) -> photo_1 (12:00)
+    names_ordered = [Path(p.path).name for p in m_skip.photos]
+    assert names_ordered.index("photo_0.jpg") < names_ordered.index("short_portrait.mp4")
+    assert names_ordered.index("short_portrait.mp4") < names_ordered.index("photo_1.jpg")
+
+    assert by_name["long_landscape.mp4"].selected_for_video is False
+    assert by_name["long_landscape.mp4"].pacing_reason is not None
+    assert "max_source_video_sec" in by_name["long_landscape.mp4"].pacing_reason
+
+    assert by_name["trimmed_custom.mp4"].selected_for_video is True
+    assert by_name["trimmed_custom.mp4"].clip_start_sec == pytest.approx(1.0, abs=0.05)
+    assert by_name["trimmed_custom.mp4"].clip_end_sec == pytest.approx(3.0, abs=0.05)
+
+    # 2. With trim_long_videos=true: long_landscape is kept and auto-trimmed centered to ~2.0s
+    toml_trim = proj_dir / "keepsake_trim.toml"
+    toml_trim.write_text(
+        toml_skip.read_text(encoding="utf-8")
+        .replace('out_dir = "./out_skip"', 'out_dir = "./out_trim"')
+        .replace("trim_long_videos = false", "trim_long_videos = true")
+        .replace("max_video_clip_sec = 2.5", "max_video_clip_sec = 2.0"),
+        encoding="utf-8",
+    )
+    assert cli_main(["--config", str(toml_trim), "scan"]) == 0
+    assert cli_main(["--config", str(toml_trim), "video"]) == 0
+
+    m_trim = Manifest.load(proj_dir / "out_trim" / "manifest.json")
+    trim_by_name = {Path(p.path).name: p for p in m_trim.photos}
+    long_rec = trim_by_name["long_landscape.mp4"]
+    assert long_rec.selected_for_video is True
+    assert long_rec.video_role == "video"
+    assert long_rec.duration_sec is not None and 1.0 <= long_rec.duration_sec <= 2.1
+    assert long_rec.clip_start_sec is not None and long_rec.clip_start_sec >= 2.0
+
+    out_mp4 = proj_dir / "out_trim" / "keepsake.mp4"
+    assert out_mp4.exists()
+    assert probe_media_duration(out_mp4) >= 6.0
+
+    # Verify embedded video audio was muted (no audio stream when no soundtrack provided)
+    probe = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=codec_type",
+            "-of",
+            "csv=p=0",
+            str(out_mp4),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert probe.stdout.strip() == ""
+
+
+def test_same_folder_videos_and_live_photo_skip(tmp_path: Path) -> None:
+    media_dir = tmp_path / "mixed_same_dir"
+    media_dir.mkdir()
+
+    exif = _build_exif(dt_str="2025:08:01 10:00:00")
+    _make_textured_image(media_dir / "IMG_001.jpg", base_rgb=(120, 140, 160), exif_bytes=exif)
+    # Companion Live Photo video sharing stem IMG_001
+    _make_synthetic_video(
+        media_dir / "IMG_001.mov",
+        width=160,
+        height=160,
+        duration_sec=1.5,
+        creation_time="2025-08-01T10:00:00Z",
+    )
+    # Standalone short video clip
+    _make_synthetic_video(
+        media_dir / "clip_002.mp4",
+        width=320,
+        height=180,
+        duration_sec=2.0,
+        creation_time="2025-08-01T10:05:00Z",
+    )
+
+    # Default include_videos=False ignores videos in photos_dir
+    m_off = scan_photos(media_dir, IngestConfig(min_sharpness=0.0, dedup_hash_distance=-1))
+    assert [Path(p.path).name for p in m_off.photos] == ["IMG_001.jpg"]
+
+    # include_videos=True + skip_live_photo_videos=True keeps clip_002.mp4, skips IMG_001.mov
+    m_on = scan_photos(
+        media_dir,
+        IngestConfig(
+            min_sharpness=0.0,
+            dedup_hash_distance=-1,
+            include_videos=True,
+            skip_live_photo_videos=True,
+        ),
+    )
+    assert [Path(p.path).name for p in m_on.photos] == ["IMG_001.jpg", "clip_002.mp4"]
+    assert m_on.photos[1].is_video is True
+    assert m_on.photos[1].selected_for_mosaic is False
+    assert m_on.photos[1].selected_for_video is True

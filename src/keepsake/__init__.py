@@ -7,6 +7,8 @@ from keepsake._config import (
     ProjectConfig,
     ProjectPathsConfig,
     TripConfig,
+    VideoClipConfig,
+    VideoClipSpec,
     VideoConfig,
 )
 from keepsake._curate import scan_photos, select_video_photos
@@ -35,6 +37,8 @@ __all__ = [
     "ProjectPathsConfig",
     "TripChapter",
     "TripConfig",
+    "VideoClipConfig",
+    "VideoClipSpec",
     "VideoConfig",
     "VideoResult",
     "build_mosaic",

@@ -71,6 +71,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_scan.add_argument("--geocode", action="store_true", help="Reverse-geocode trip centroids.")
     p_scan.add_argument("--max-video-photos", type=int, default=None, help="Max photos for video.")
+    p_scan.add_argument(
+        "--videos-dir",
+        type=Path,
+        default=None,
+        help="Optional separate folder containing short video clips.",
+    )
+    p_scan.add_argument(
+        "--include-videos",
+        action="store_true",
+        help="Also scan photos_dir for short video clips.",
+    )
 
     # mosaic
     p_mos = sub.add_parser("mosaic", help="Build a print-ready photomosaic portrait.")
@@ -261,6 +272,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Climax window length in seconds.",
     )
     p_run.add_argument("--geocode", action="store_true", help="Reverse-geocode trip locations.")
+    p_run.add_argument(
+        "--videos-dir",
+        type=Path,
+        default=None,
+        help="Optional separate folder containing short video clips.",
+    )
+    p_run.add_argument(
+        "--include-videos",
+        action="store_true",
+        help="Also scan photos_dir for short video clips.",
+    )
 
     return parser
 
@@ -300,6 +322,10 @@ def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             cfg.trips.geocode = True
         if args.max_video_photos is not None:
             cfg.ingest.max_video_photos = args.max_video_photos
+        if args.videos_dir is not None:
+            cfg.project.videos_dir = str(args.videos_dir)
+        if args.include_videos:
+            cfg.ingest.include_videos = True
         manifest = _run_scan_and_trips(photos_dir, cfg)
         manifest.save(manifest_out)
         _print_scan_summary(manifest, manifest_out)
@@ -536,6 +562,10 @@ def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         audio_specs = _resolve_cli_audio_specs(args.audio, cfg)
         if args.geocode:
             cfg.trips.geocode = True
+        if args.videos_dir is not None:
+            cfg.project.videos_dir = str(args.videos_dir)
+        if args.include_videos:
+            cfg.ingest.include_videos = True
         if args.auto_climax:
             cfg.video.auto_climax = True
         if args.climax_sec is not None:
@@ -578,7 +608,12 @@ def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
 
 
 def _run_scan_and_trips(photos_dir: Path, cfg: ProjectConfig) -> Manifest:
-    manifest = scan_photos(photos_dir, cfg.ingest)
+    manifest = scan_photos(
+        photos_dir,
+        cfg.ingest,
+        videos_dir=cfg.project.videos_dir,
+        video_clips=cfg.project.resolved_video_clip_specs() or None,
+    )
     cluster_trips(manifest, cfg.trips)
     select_video_photos(manifest, cfg.ingest.max_video_photos)
     return manifest
@@ -640,14 +675,16 @@ def _override_video_config(base: VideoConfig, args: argparse.Namespace) -> Video
 
 def _print_pacing_summary(plan: PacingPlan, manifest_path: Path | None = None) -> None:
     suffix = f" Saved to {manifest_path}" if manifest_path else ""
+    video_part = f", {plan.video_count} video" if plan.video_count else ""
     logger.info(
-        "Pacing plan: %d photos (~%.1fs) -> %d burst, %d standard, %d hero "
+        "Pacing plan: %d clips (~%.1fs) -> %d burst, %d standard, %d hero%s "
         "(clip range %.2fs–%.2fs, avg %.2fs).%s",
         len(plan.clips),
         plan.total_photo_span_sec,
         plan.burst_count,
         plan.standard_count,
         plan.hero_count,
+        video_part,
         plan.min_clip_sec,
         plan.max_clip_sec,
         plan.avg_clip_sec,
@@ -656,14 +693,18 @@ def _print_pacing_summary(plan: PacingPlan, manifest_path: Path | None = None) -
 
 
 def _print_scan_summary(manifest: Manifest, out_path: Path) -> None:
+    photo_total = sum(1 for p in manifest.photos if not p.is_video)
+    video_total = sum(1 for p in manifest.photos if p.is_video)
     mosaic_count = sum(1 for p in manifest.photos if p.selected_for_mosaic)
-    video_count = sum(1 for p in manifest.photos if p.selected_for_video)
+    video_selected = sum(1 for p in manifest.photos if p.selected_for_video)
+    media_str = (
+        f"{photo_total} photos + {video_total} videos" if video_total else f"{photo_total} photos"
+    )
     logger.info(
-        "Scanned %d photos -> %d curated for mosaic, %d selected for video, "
-        "%d chapter(s). Manifest: %s",
-        len(manifest.photos),
+        "Scanned %s -> %d curated for mosaic, %d selected for video, %d chapter(s). Manifest: %s",
+        media_str,
         mosaic_count,
-        video_count,
+        video_selected,
         len(manifest.trips),
         out_path,
     )

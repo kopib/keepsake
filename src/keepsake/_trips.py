@@ -97,9 +97,11 @@ def cluster_trips(
     config: TripConfig | None = None,
     geocoder: Geocoder | None = None,
 ) -> list[TripChapter]:
-    """Group curated photos into sequential trip chapters and attach to `manifest`."""
+    """Group curated photos and short videos into sequential trip chapters."""
     cfg = config or TripConfig()
-    active = [p for p in manifest.photos if p.selected_for_mosaic]
+    active = [
+        p for p in manifest.photos if p.selected_for_mosaic or (p.is_video and p.selected_for_video)
+    ]
     active.sort(key=lambda r: (r.timestamp or "9999", r.path))
 
     if not active:

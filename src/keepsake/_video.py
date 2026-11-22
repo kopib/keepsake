@@ -69,6 +69,7 @@ class VideoResult:
     has_audio: bool
     audio_segments: list[ResolvedAudioSegment] = field(default_factory=list)
     pacing_plan: PacingPlan | None = None
+    video_clip_count: int = 0
 
 
 def render_keepsake_video(
@@ -301,6 +302,7 @@ def render_keepsake_video(
         has_audio=bool(segments),
         audio_segments=segments,
         pacing_plan=plan,
+        video_clip_count=plan.video_count,
     )
 
 
@@ -476,10 +478,11 @@ def _resolve_pacing_plan(
                     transition_after_sec=trans
                     if idx < len(photos) - 1
                     else min(cfg.transition_sec, dur * 0.35),
-                    role=rec.video_role or "standard",
+                    role=rec.video_role or ("video" if rec.is_video else "standard"),
                     reason=rec.pacing_reason or "manifest override",
                     start_time_sec=round(cursor, 3),
                     energy=float(rec.audio_energy) if rec.audio_energy is not None else 0.5,
+                    clip_start_sec=float(rec.clip_start_sec or 0.0),
                 )
             )
             cursor += max(0.1, dur - (trans if idx < len(photos) - 1 else 0.0))
@@ -490,6 +493,7 @@ def _resolve_pacing_plan(
             burst_count=sum(1 for c in clips if c.role == "burst"),
             standard_count=sum(1 for c in clips if c.role == "standard"),
             hero_count=sum(1 for c in clips if c.role == "hero"),
+            video_count=sum(1 for c in clips if c.role == "video"),
             min_clip_sec=round(min(durs), 3),
             max_clip_sec=round(max(durs), 3),
             avg_clip_sec=round(sum(durs) / len(durs), 3),
@@ -665,8 +669,27 @@ def _execute_render_job(
 
     assert job.item is not None
     item = job.item
-    composed = tmp_dir / f"frame_{job.slot_idx:04d}.png"
     clip_path = tmp_dir / f"clip_{job.slot_idx:04d}.mp4"
+    if item.photo.is_video:
+        actual_dur = _render_video_clip(
+            Path(item.photo.path),
+            clip_path,
+            width=width,
+            height=height,
+            src_width=item.photo.width,
+            src_height=item.photo.height,
+            start_sec=item.clip_start_sec,
+            duration_sec=item.duration_sec,
+            fps=cfg.fps,
+            portrait_mode=cfg.portrait_mode,
+            codec=cfg.codec,
+            crf=cfg.crf,
+            preset=cfg.preset,
+            threads=threads,
+        )
+        return ClipSpec(clip_path, actual_dur, item.transition_after_sec)
+
+    composed = tmp_dir / f"frame_{job.slot_idx:04d}.png"
     try:
         compose_photo_frame(
             item.photo.path,
@@ -742,6 +765,82 @@ def _execute_render_job(
     finally:
         composed.unlink(missing_ok=True)
     return ClipSpec(clip_path, actual_dur, item.transition_after_sec)
+
+
+def _render_video_clip(
+    video_path: Path,
+    out_path: Path,
+    *,
+    width: int,
+    height: int,
+    src_width: int,
+    src_height: int,
+    start_sec: float,
+    duration_sec: float,
+    fps: int,
+    portrait_mode: str,
+    codec: str,
+    crf: int,
+    preset: str,
+    threads: int | None = None,
+) -> float:
+    """Trim, frame, normalize FPS/SAR, and mute a short video clip for seamless joining."""
+    total_frames = max(2, round(duration_sec * fps))
+    target_dur = total_frames / float(fps)
+
+    src_ratio = (src_width / src_height) if (src_width > 0 and src_height > 0) else (width / height)
+    dst_ratio = width / height
+    same_aspect = abs(src_ratio - dst_ratio) <= 0.03
+
+    cmd = ["ffmpeg", "-y"]
+    if start_sec > 0.01:
+        cmd.extend(["-ss", f"{start_sec:.3f}"])
+    cmd.extend(["-i", str(video_path), "-t", f"{target_dur:.4f}"])
+
+    if same_aspect or portrait_mode == "crop":
+        vf = (
+            f"fps={fps},scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height},setsar=1,format=yuv420p"
+        )
+        cmd.extend(["-vf", vf])
+    elif portrait_mode == "pad":
+        vf = (
+            f"fps={fps},scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=#0E1014,setsar=1,format=yuv420p"
+        )
+        cmd.extend(["-vf", vf])
+    else:
+        fc = (
+            f"[0:v]fps={fps},setsar=1,split=2[bg][fg];"
+            f"[bg]scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height},gblur=sigma=24,eq=brightness=-0.10:saturation=0.9[bgb];"
+            f"[fg]scale={width}:{height}:force_original_aspect_ratio=decrease[fgs];"
+            f"[bgb][fgs]overlay=(W-w)/2:(H-h)/2,format=yuv420p[v]"
+        )
+        cmd.extend(["-filter_complex", fc, "-map", "[v]"])
+
+    cmd.extend(
+        [
+            "-an",
+            "-r",
+            str(fps),
+            "-c:v",
+            codec,
+            "-crf",
+            str(crf),
+            "-preset",
+            preset,
+            "-video_track_timescale",
+            "90000",
+        ]
+    )
+    if threads is not None:
+        cmd.extend(["-threads", str(threads)])
+    cmd.append(str(out_path))
+    _run_ffmpeg(cmd)
+
+    probed = probe_media_duration(out_path)
+    return probed if probed > 0.05 else target_dur
 
 
 def _render_still_clip(
