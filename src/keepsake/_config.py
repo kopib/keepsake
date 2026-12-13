@@ -106,7 +106,7 @@ class VideoConfig:
     motion_sync: bool = True
     camera_motion: Literal["zoom", "subtle_pan", "none"] = "zoom"
     transition_sec: float = 0.8
-    portrait_mode: Literal["blurred_bg", "pad", "crop"] = "blurred_bg"
+    portrait_mode: Literal["blurred_bg", "smart_fill", "pad", "crop", "fill"] = "blurred_bg"
     include_title_cards: bool = True
     title_card_mode: Literal["year", "chapter", "none"] = "year"
     year_card_prefix: str = "Year "

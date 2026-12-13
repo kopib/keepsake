@@ -82,11 +82,19 @@ def plan_video_pacing(
     if not photos:
         raise ValueError("No photos available for video pacing.")
 
+    effective_card_mode = config.title_card_mode if config.include_title_cards else "none"
     contexts = _score_photo_contexts(
         manifest,
         photos,
-        title_card_mode=config.title_card_mode if config.include_title_cards else "none",
+        title_card_mode=effective_card_mode,
     )
+    card_indices = _title_card_start_indices(photos, mode=effective_card_mode)
+    card_step = (
+        max(0.1, config.title_card_sec - min(config.transition_sec, config.title_card_sec * 0.4))
+        if card_indices
+        else 0.0
+    )
+
     min_d = max(0.15, config.min_clip_sec)
     max_d = max(min_d + 0.2, config.max_clip_sec)
     beats = timeline.beat_times if (timeline and config.beat_sync) else []
@@ -99,24 +107,30 @@ def plan_video_pacing(
     reasons: list[str] = []
     energies: list[float] = []
 
-    t = 0.0
+    photo_elapsed = 0.0
+    audio_t = 0.0
+    total_audio_span = target_span + len(card_indices) * card_step
     n = len(contexts)
     for idx, ctx in enumerate(contexts):
+        if idx in card_indices:
+            audio_t += card_step
+
         remaining_clips = n - idx
-        remaining_time = max(min_d * remaining_clips, target_span - t)
+        remaining_time = max(min_d * remaining_clips, target_span - photo_elapsed)
         avg_remaining = remaining_time / remaining_clips
 
-        progress = min(1.0, t / target_span) if target_span > 0 else 0.0
-        raw_energy = _sample_energy(timeline, t, progress)
+        progress = min(1.0, audio_t / total_audio_span) if total_audio_span > 0 else 0.0
+        raw_energy = _sample_energy(timeline, audio_t, progress)
         rel_energy = _normalize_energy(raw_energy, e_lo, e_hi)
-        beat_density = _local_beat_density(beats, t)
+        beat_density = _local_beat_density(beats, audio_t)
+        beat_interval = _local_beat_interval(beats, audio_t)
 
         if ctx.photo.is_video:
             clip_start, dur, trans, v_reason = _plan_video_clip_window(
                 ctx.photo,
                 config,
                 fps=fps,
-                t=t,
+                t=audio_t,
                 beats=beats,
             )
             raw_clip_starts.append(clip_start)
@@ -125,18 +139,21 @@ def plan_video_pacing(
             roles.append("video")
             energies.append(rel_energy)
             reasons.append(v_reason)
-            t += max(0.1, dur - (trans if idx < n - 1 else 0.0))
+            step = max(0.1, dur - (trans if idx < n - 1 else 0.0))
+            photo_elapsed += step
+            audio_t += step
             continue
 
         role, dur, trans, mode_tag = _assign_slot(
             ctx,
             energy=rel_energy,
             beat_density=beat_density,
+            beat_interval=beat_interval,
             avg_remaining=avg_remaining,
             min_d=min_d,
             max_d=max_d,
             base_transition=config.transition_sec,
-            t=t,
+            t=audio_t,
             beats=beats,
             is_last=(idx == n - 1),
         )
@@ -155,7 +172,9 @@ def plan_video_pacing(
         tags = [*ctx.reason_tags, mode_tag]
         reasons.append("; ".join(dict.fromkeys(tags)))
 
-        t += max(0.1, dur - (trans if idx < n - 1 else 0.0))
+        step = max(0.1, dur - (trans if idx < n - 1 else 0.0))
+        photo_elapsed += step
+        audio_t += step
 
     # Enforce neighbor-safe transitions so ffmpeg xfade never shrinks overlaps unexpectedly
     _clamp_transitions_to_neighbors(raw_durations, raw_transitions)
@@ -172,8 +191,11 @@ def plan_video_pacing(
     )
 
     clips: list[PlannedClip] = []
-    cursor = 0.0
+    audio_cursor = 0.0
+    photo_cursor = 0.0
     for idx, ctx in enumerate(contexts):
+        if idx in card_indices:
+            audio_cursor += card_step
         dur = raw_durations[idx]
         trans = raw_transitions[idx] if idx < n - 1 else min(config.transition_sec, dur * 0.35)
         clips.append(
@@ -183,17 +205,31 @@ def plan_video_pacing(
                 transition_after_sec=trans,
                 role=roles[idx],
                 reason=reasons[idx],
-                start_time_sec=round(cursor, 3),
+                start_time_sec=round(audio_cursor, 3),
                 energy=round(energies[idx], 3),
                 clip_start_sec=raw_clip_starts[idx],
             )
         )
-        cursor += max(0.1, dur - (trans if idx < n - 1 else 0.0))
+        step = max(0.1, dur - (trans if idx < n - 1 else 0.0))
+        audio_cursor += step
+        photo_cursor += step
+
+    # Post-rebalance zero-drift beat lock so cuts stay snapped to musical beats
+    if beats:
+        lock_cuts_to_beats(
+            clips,
+            beats,
+            fps=fps,
+            min_d=min_d,
+            max_d=max_d * 1.25,
+            card_indices=card_indices,
+            card_step=card_step,
+        )
 
     if persist_to_manifest:
         _write_plan_to_manifest(manifest, clips)
 
-    return _summarize_plan(clips, total_span=cursor)
+    return _summarize_plan(clips, total_span=photo_cursor)
 
 
 def _build_uniform_plan(
@@ -450,6 +486,7 @@ def _assign_slot(
     *,
     energy: float,
     beat_density: float,
+    beat_interval: float | None,
     avg_remaining: float,
     min_d: float,
     max_d: float,
@@ -458,37 +495,69 @@ def _assign_slot(
     beats: list[float],
     is_last: bool,
 ) -> tuple[str, float, float, str]:
-    # Burst micro-sequences always play as rapid kinetic cuts
+    # Burst micro-sequences always play as rapid kinetic cuts locked to 1 beat when available
     if ctx.is_burst_member:
-        target = min(0.36, max(min_d, min_d + 0.12 * (1.0 - energy)))
-        dur = _snap_to_beat(t, target, beats, min_d=min_d, max_d=0.42)
+        target = min(0.42, max(min_d, beat_interval or (min_d + 0.12 * (1.0 - energy))))
+        dur = _snap_to_beat(t, target, beats, min_d=min_d, max_d=0.48)
         return "burst", dur, 0.0, "kinetic burst cut"
 
-    # High-energy chorus peaks or rapid beat clusters trigger crisp 0.20s-0.45s cuts
-    if (energy >= 0.58 or beat_density >= 2.2) and not ctx.is_anchor and ctx.importance < 0.72:
-        target = min(0.48, max(min_d, 0.44 - 0.22 * max(0.0, energy - 0.55) / 0.45))
-        dur = _snap_to_beat(t, target, beats, min_d=min_d, max_d=0.52)
-        return "burst", dur, 0.0, f"high audio energy ({energy:.2f})"
+    # Fast tempo / high-energy drop -> cut on every 1 beat (snappy hard cuts!)
+    is_fast_tempo = beat_interval is not None and beat_interval <= 0.48
+    is_slow_tempo = beat_interval is None or beat_interval >= 0.80
+    if (
+        (energy >= 0.58 or beat_density >= 2.1 or (is_fast_tempo and energy >= 0.42))
+        and not ctx.is_anchor
+        and ctx.importance < 0.72
+    ):
+        if beat_interval is not None:
+            # 1 beat if >= min_d, else 2 beats so cuts stay readable and locked to the beat grid
+            beat_target = beat_interval if beat_interval >= min_d else beat_interval * 2.0
+            target = min(0.54, max(min_d, beat_target))
+        else:
+            target = min(0.48, max(min_d, 0.44 - 0.22 * max(0.0, energy - 0.55) / 0.45))
+        dur = _snap_to_beat(t, target, beats, min_d=min_d, max_d=0.58)
+        return "burst", dur, 0.0, f"beat drop ({energy:.2f})"
 
-    # Quiet vocal builds or year anchors earn expressive Ken Burns hero holds
+    # Slow tempo, quiet vocal builds, or section anchors -> expressive 2-4 beat hero holds
     if (
         (ctx.is_anchor and energy < 0.75)
         or (ctx.importance >= 0.70 and energy < 0.52)
-        or energy < 0.26
+        or energy < 0.28
+        or (is_slow_tempo and energy < 0.50)
     ):
-        base = max(
-            1.45,
-            min(max_d, avg_remaining * 1.45 + 0.65 * ctx.importance - 0.35 * energy),
-        )
-        dur = _snap_to_beat(t, base, beats, min_d=1.35, max_d=max_d)
-        trans = (
-            min(base_transition, dur * 0.35) if not is_last else min(base_transition, dur * 0.35)
-        )
+        if beat_interval is not None:
+            # Hold 2-4 beats proportional to tempo & remaining photo budget
+            desired_beats = max(2, min(4, round(max(1.5, avg_remaining * 1.35) / beat_interval)))
+            base = max(1.35, min(max_d, desired_beats * beat_interval))
+        else:
+            base = max(
+                1.45,
+                min(max_d, avg_remaining * 1.45 + 0.65 * ctx.importance - 0.35 * energy),
+            )
+        trans = min(base_transition, base * 0.35)
+        dur = _snap_to_beat(t, base, beats, min_d=1.25, max_d=max_d, transition_sec=trans)
+        trans = min(base_transition, dur * 0.35)
         return "hero", dur, trans, f"hero hold (energy {energy:.2f})"
 
-    # Standard music-paced shot
-    base = max(0.55, min(1.55, avg_remaining * (1.15 - 0.50 * energy) + 0.25 * ctx.importance))
-    dur = _snap_to_beat(t, base, beats, min_d=0.50, max_d=1.75)
+    # Standard music-paced shot -> follows local tempo directly (1-3 beats)
+    if beat_interval is not None:
+        raw_target = max(
+            0.45, min(max_d, avg_remaining * (1.15 - 0.50 * energy) + 0.20 * ctx.importance)
+        )
+        n_beats = max(1, min(4, round(raw_target / beat_interval)))
+        base = max(min_d, min(max_d, n_beats * beat_interval))
+    else:
+        base = max(0.55, min(1.55, avg_remaining * (1.15 - 0.50 * energy) + 0.25 * ctx.importance))
+
+    est_trans = 0.0 if (energy >= 0.44 or base < 0.90) else min(base_transition * 0.55, base * 0.28)
+    dur = _snap_to_beat(
+        t,
+        base,
+        beats,
+        min_d=max(min_d, 0.42),
+        max_d=min(max_d, 1.85),
+        transition_sec=est_trans,
+    )
     if energy >= 0.44 or dur < 0.85:
         trans = 0.0
     else:
@@ -589,20 +658,147 @@ def _snap_to_beat(
     *,
     min_d: float,
     max_d: float,
+    transition_sec: float = 0.0,
 ) -> float:
+    """Snap clip duration so its visual cut (or crossfade midpoint) lands directly on a beat."""
     if not beats:
         return max(min_d, min(max_d, target_dur))
-    desired_end = t + target_dur
-    lo_idx = bisect.bisect_left(beats, t + min_d)
-    hi_idx = bisect.bisect_right(beats, t + max_d)
+    half_tr = transition_sec * 0.5 if transition_sec > 0.05 else 0.0
+    desired_visual_cut = t + target_dur - half_tr
+    lo_idx = bisect.bisect_left(beats, t + min_d - half_tr)
+    hi_idx = bisect.bisect_right(beats, t + max_d - half_tr)
     if lo_idx >= hi_idx:
         return max(min_d, min(max_d, target_dur))
 
-    best_beat = min(beats[lo_idx:hi_idx], key=lambda b: abs(b - desired_end))
-    # Only snap if a beat sits reasonably close to the intended rhythm
-    if abs(best_beat - desired_end) <= max(0.18, target_dur * 0.35):
-        return max(min_d, min(max_d, best_beat - t))
+    best_beat = min(beats[lo_idx:hi_idx], key=lambda b: abs(b - desired_visual_cut))
+    if abs(best_beat - desired_visual_cut) <= max(0.32, target_dur * 0.45):
+        return max(min_d, min(max_d, (best_beat - t) + half_tr))
     return max(min_d, min(max_d, target_dur))
+
+
+def _local_beat_interval(
+    beats: list[float],
+    t: float,
+    window_sec: float = 4.0,
+) -> float | None:
+    """Estimate the local median inter-beat interval (seconds/beat) around timestamp `t`."""
+    if len(beats) < 2:
+        return None
+    half = window_sec * 0.5
+    lo = bisect.bisect_left(beats, t - half)
+    hi = bisect.bisect_right(beats, t + half)
+    local = beats[lo:hi]
+    if len(local) < 3:
+        return None
+    gaps = sorted(b - a for a, b in zip(local, local[1:], strict=False) if b > a)
+    if not gaps:
+        return None
+    return gaps[len(gaps) // 2]
+
+
+def _title_card_start_indices(photos: list[PhotoRecord], *, mode: str) -> set[int]:
+    """Return photo indices that are immediately preceded by a section title card."""
+    if not photos or mode == "none":
+        return set()
+    starts: set[int] = set()
+    if mode == "year":
+        prev_year: int | None = None
+        for idx, rec in enumerate(photos):
+            yr = rec.parsed_timestamp.year if rec.parsed_timestamp else None
+            if idx == 0 or yr != prev_year:
+                if yr is not None:
+                    starts.add(idx)
+            prev_year = yr
+        return starts
+    # Chapter mode: a title card precedes index 0 and every trip_index boundary
+    prev_trip: int | None = None
+    for idx, rec in enumerate(photos):
+        if idx == 0 or rec.trip_index != prev_trip:
+            starts.add(idx)
+        prev_trip = rec.trip_index
+    return starts
+
+
+def lock_cuts_to_beats(
+    clips: list[PlannedClip],
+    beats: list[float],
+    *,
+    fps: int,
+    min_d: float,
+    max_d: float,
+    card_indices: set[int] | None = None,
+    card_step: float = 0.0,
+) -> None:
+    """Nudge inter-clip cut boundaries onto exact beats without changing total duration."""
+    if not beats or len(clips) < 2:
+        return
+    cards = card_indices or set()
+    n = len(clips)
+
+    def _clip_floor(i: int) -> float:
+        prev_tr = clips[i - 1].transition_after_sec if (i > 0 and i not in cards) else 0.0
+        curr_tr = clips[i].transition_after_sec if i < n - 1 else 0.0
+        has_tr = prev_tr > 0.05 or curr_tr > 0.05
+        return max(
+            min_d,
+            0.55 if has_tr else min_d,
+            (prev_tr / 0.40) if prev_tr > 0.05 else min_d,
+            (curr_tr / 0.40) if curr_tr > 0.05 else min_d,
+        )
+
+    t_curr = 0.0
+    for idx in range(n):
+        if idx in cards:
+            t_curr += card_step
+        clips[idx].start_time_sec = round(t_curr, 3)
+
+        if idx < n - 1 and (idx + 1) not in cards and clips[idx].role != "video":
+            a = clips[idx]
+            half_tr = a.transition_after_sec * 0.5 if a.transition_after_sec > 0.05 else 0.0
+            t_visual = t_curr + a.duration_sec - half_tr
+
+            pos = bisect.bisect_left(beats, t_visual)
+            candidates: list[float] = []
+            if pos > 0:
+                candidates.append(beats[pos - 1])
+            if pos < len(beats):
+                candidates.append(beats[pos])
+            candidates.sort(key=lambda bt: abs(bt - t_visual))
+
+            floor_a = _clip_floor(idx)
+            applied = False
+            for beat in candidates:
+                raw_shift = beat - t_visual
+                if abs(raw_shift) > 0.55:
+                    continue
+                shift = round(raw_shift * fps) / float(fps)
+                if shift == 0.0:
+                    applied = True
+                    break
+                new_a = round(a.duration_sec + shift, 4)
+                if not (floor_a <= new_a <= max_d):
+                    continue
+                # Absorb `-shift` in the nearest following non-video clip in the same section
+                for j in range(idx + 1, min(n, idx + 5)):
+                    if j in cards:
+                        break
+                    if clips[j].role == "video":
+                        continue
+                    new_j = round(clips[j].duration_sec - shift, 4)
+                    if _clip_floor(j) <= new_j <= max_d:
+                        a.duration_sec = new_a
+                        clips[j].duration_sec = new_j
+                        a.photo.duration_sec = round(new_a, 3)
+                        clips[j].photo.duration_sec = round(new_j, 3)
+                        applied = True
+                        break
+                if applied:
+                    break
+
+        t_curr += max(
+            0.1,
+            clips[idx].duration_sec - (clips[idx].transition_after_sec if idx < n - 1 else 0.0),
+        )
 
 
 def _nearest_neighbor_minutes(photos: list[PhotoRecord], idx: int) -> float | None:

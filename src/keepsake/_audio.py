@@ -395,7 +395,7 @@ def analyze_audio_dynamics(
     segments: list[ResolvedAudioSegment] | None = None,
     *,
     step_sec: float = 0.1,
-    min_beat_gap_sec: float = 0.20,
+    min_beat_gap_sec: float = 0.24,
 ) -> AudioTimeline:
     """Compute normalized RMS energy curve and transient beat timestamps from audio."""
     sample_rate = 16000
@@ -440,10 +440,11 @@ def _detect_beats_spectral_flux(
     *,
     sample_rate: int,
     frame_sec: float = 0.02,
-    min_gap_sec: float = 0.20,
+    min_gap_sec: float = 0.24,
 ) -> list[float]:
+    """Detect musical beats/onsets using log-compressed, percussion-weighted spectral flux."""
     hop = max(64, round(sample_rate * frame_sec))
-    win_len = hop * 2
+    win_len = max(1024, hop * 2)
     if samples.size < win_len:
         return []
 
@@ -451,19 +452,36 @@ def _detect_beats_spectral_flux(
     indices = np.arange(win_len)[None, :] + (np.arange(n_frames) * hop)[:, None]
     windowed = samples[indices] * np.hanning(win_len)[None, :]
     mags = np.abs(np.fft.rfft(windowed, axis=1))
-    diff = np.maximum(0.0, np.diff(mags, axis=0, prepend=mags[:1]))
-    flux = np.sum(diff, axis=1)
+
+    # Log-magnitude compression lets both quiet intros and loud choruses produce crisp onsets
+    log_mags = np.log1p(10.0 * mags)
+
+    # Weight bass/kick (40-220 Hz) and snare/percussion (220-2500 Hz) over vocal/cymbal hiss
+    freqs = np.fft.rfftfreq(win_len, d=1.0 / sample_rate)
+    weights = np.full(freqs.shape, 0.05, dtype=np.float32)
+    weights[(freqs >= 40.0) & (freqs < 220.0)] = 2.5
+    weights[(freqs >= 220.0) & (freqs < 2500.0)] = 1.2
+    weights[(freqs >= 2500.0) & (freqs < 6000.0)] = 0.35
+    weights /= float(np.sum(weights)) or 1.0
+
+    diff = np.maximum(0.0, np.diff(log_mags, axis=0, prepend=log_mags[:1]))
+    flux = diff @ weights
 
     if flux.size < 3:
         return []
 
-    # Adaptive local threshold so quiet builds and loud drops both yield crisp beats
-    kernel = max(5, round(0.4 / frame_sec))
+    # Adaptive local threshold with a mild global floor so quiet builds and loud drops both track beats
+    kernel = max(7, round(0.70 / frame_sec))
+    if kernel % 2 == 0:
+        kernel += 1
     pad = kernel // 2
     padded = np.pad(flux, pad, mode="edge")
-    local_mean = np.convolve(padded, np.ones(kernel) / kernel, mode="valid")[: flux.size]
-    global_thresh = float(np.mean(flux) + 0.65 * np.std(flux))
-    threshold = np.maximum(local_mean * 1.35, global_thresh * 0.5)
+    local_mean = np.convolve(padded, np.ones(kernel, dtype=np.float32) / kernel, mode="valid")[
+        : flux.size
+    ]
+    global_floor = float(np.percentile(flux, 55))
+    flux_std = float(np.std(flux))
+    threshold = np.maximum(local_mean * 1.40 + 0.15 * flux_std, global_floor)
 
     peaks: list[int] = []
     min_gap_frames = max(1, round(min_gap_sec / frame_sec))
@@ -474,7 +492,8 @@ def _detect_beats_spectral_flux(
             elif flux[i] > flux[peaks[-1]]:
                 peaks[-1] = i
 
-    return [round((idx * hop) / float(sample_rate), 3) for idx in peaks]
+    half_win_sec = (win_len * 0.5) / float(sample_rate)
+    return [round((idx * hop) / float(sample_rate) + half_win_sec, 3) for idx in peaks]
 
 
 def _find_peak_rms_sec(samples: np.ndarray, *, sample_rate: int, hop_sec: float) -> float:

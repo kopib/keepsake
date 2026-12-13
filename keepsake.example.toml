@@ -77,7 +77,7 @@ dynamic_fill_from_curated = true                  # Pull additional curated phot
 beat_sync                 = true                  # Snap clip cut boundaries to detected audio beats/onsets
 
 # --- Framing, Motion & Transitions ---
-portrait_mode             = "blurred_bg"          # Portrait photo handling: "blurred_bg", "pad", or "crop"
+portrait_mode             = "smart_fill"          # Framing: "smart_fill" (landscape full-bleed, portrait blurred_bg), "crop"/"fill" (all full-bleed), "blurred_bg" (never crop), or "pad"
 camera_motion             = "zoom"                # "zoom" (calm centered zoom), "subtle_pan" (gentle landscape drift), or "none"
 motion_sync               = true                  # Scale centered zoom depth & beat-punch subtly with audio energy
 zoom_strength             = 0.07                  # Base Ken Burns zoom depth (0.05 = gentle, 0.08 = noticeable)

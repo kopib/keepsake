@@ -1402,3 +1402,153 @@ def test_same_folder_videos_and_live_photo_skip(tmp_path: Path) -> None:
     assert m_on.photos[1].is_video is True
     assert m_on.photos[1].selected_for_mosaic is False
     assert m_on.photos[1].selected_for_video is True
+
+
+def test_beat_sync_follows_tempo_and_accounts_for_title_cards(tmp_path: Path) -> None:
+    import wave
+
+    # 16s track: slow 1.0s kick pulses in 0..8s, fast 0.36s loud drum hits in 8..16s
+    sr = 16000
+    n_samples = sr * 16
+    t = np.arange(n_samples, dtype=np.float32) / sr
+    signal = np.zeros(n_samples, dtype=np.float32)
+
+    slow_beats = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+    fast_beats = [8.0 + k * 0.36 for k in range(22)]
+    for bt in slow_beats:
+        mask = (t >= bt) & (t < bt + 0.08)
+        dt = t[mask] - bt
+        signal[mask] += 0.35 * np.exp(-dt * 28.0) * np.sin(2.0 * np.pi * 100.0 * dt)
+    for bt in fast_beats:
+        mask = (t >= bt) & (t < bt + 0.08)
+        dt = t[mask] - bt
+        signal[mask] += (
+            0.90
+            * np.exp(-dt * 30.0)
+            * (0.7 * np.sin(2.0 * np.pi * 110.0 * dt) + 0.3 * np.sin(2.0 * np.pi * 520.0 * dt))
+        )
+    # Soft background bed so energy curve is smooth
+    signal += np.where(t >= 8.0, 0.14, 0.03) * np.sin(2.0 * np.pi * 220.0 * t)
+    pcm = (np.clip(signal, -1.0, 1.0) * 32767.0).astype(np.int16)
+
+    wav_path = tmp_path / "tempo_shift.wav"
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+    timeline = analyze_audio_dynamics(wav_path, step_sec=0.1)
+    assert len(timeline.beat_times) >= 15
+
+    photos_dir = tmp_path / "photos"
+    photos_dir.mkdir()
+    for idx in range(22):
+        exif = _build_exif(dt_str=f"2025:06:10 12:{idx:02d}:00")
+        _make_textured_image(
+            photos_dir / f"p_{idx:02d}.jpg",
+            base_rgb=(70 + (idx * 9) % 150, 120, 190 - (idx * 7) % 120),
+            exif_bytes=exif,
+        )
+
+    manifest = scan_photos(photos_dir, IngestConfig(min_sharpness=0.0, dedup_hash_distance=-1))
+    cluster_trips(manifest, TripConfig(max_gap_hours=24.0))
+
+    v_cfg = VideoConfig(
+        resolution="720P",
+        fps=30,
+        pacing_mode="dynamic",
+        target_avg_clip_sec=0.65,
+        min_clip_sec=0.20,
+        max_clip_sec=2.40,
+        transition_sec=0.60,
+        include_title_cards=True,
+        title_card_mode="year",
+        title_card_sec=2.0,
+        beat_sync=True,
+        mosaic_finale_sec=0.0,
+    )
+
+    card_overhead = v_cfg.title_card_sec - v_cfg.transition_sec
+    plan = plan_video_pacing(
+        manifest,
+        16.0 - card_overhead,
+        v_cfg,
+        timeline=timeline,
+        persist_to_manifest=True,
+    )
+
+    # First photo must start AFTER the year title card on the audio clock
+    assert plan.clips[0].start_time_sec == pytest.approx(card_overhead, abs=0.15)
+
+    # Clips in the fast second half must be notably faster than clips in the slow first half
+    slow_durs = [c.duration_sec for c in plan.clips if c.start_time_sec < 7.2]
+    fast_durs = [c.duration_sec for c in plan.clips if c.start_time_sec >= 8.2]
+    assert slow_durs and fast_durs
+    assert (sum(fast_durs) / len(fast_durs)) < (sum(slow_durs) / len(slow_durs)) * 0.70
+
+    # Majority of photo-to-photo visual cuts must align tightly with detected beats
+    aligned = 0
+    checked = 0
+    for clip in plan.clips[:-1]:
+        half_tr = clip.transition_after_sec * 0.5 if clip.transition_after_sec > 0.05 else 0.0
+        t_cut = clip.start_time_sec + clip.duration_sec - half_tr
+        nearest_dist = min(abs(bt - t_cut) for bt in timeline.beat_times)
+        checked += 1
+        if nearest_dist <= 0.08:
+            aligned += 1
+    assert checked >= 10
+    assert aligned / checked >= 0.75
+
+
+def test_photo_framing_modes_smart_fill_and_crop(tmp_path: Path) -> None:
+    from keepsake._video import compose_photo_frame
+
+    land_path = tmp_path / "land_4x3.png"
+    port_path = tmp_path / "port_3x4.png"
+    Image.new("RGB", (400, 300), (40, 210, 230)).save(land_path)
+    Image.new("RGB", (300, 400), (230, 50, 190)).save(port_path)
+
+    # blurred_bg: edge is dimmed (< 130) on both 4:3 and 3:4
+    out_bg_l = compose_photo_frame(
+        land_path, tmp_path / "bg_l.png", width=320, height=180, portrait_mode="blurred_bg"
+    )
+    out_bg_p = compose_photo_frame(
+        port_path, tmp_path / "bg_p.png", width=320, height=180, portrait_mode="blurred_bg"
+    )
+    with Image.open(out_bg_l) as im_l, Image.open(out_bg_p) as im_p:
+        assert im_l.getpixel((2, 90))[2] < 140
+        assert im_p.getpixel((2, 90))[0] < 140
+        # Portrait fills full vertical height cleanly (no top/bottom gap)
+        assert im_p.getpixel((160, 2))[0] > 200
+
+    # smart_fill: 4:3 landscape fills edge-to-edge; 3:4 portrait stays uncropped with blurred sides
+    out_sf_l = compose_photo_frame(
+        land_path, tmp_path / "sf_l.png", width=320, height=180, portrait_mode="smart_fill"
+    )
+    out_sf_p = compose_photo_frame(
+        port_path, tmp_path / "sf_p.png", width=320, height=180, portrait_mode="smart_fill"
+    )
+    with Image.open(out_sf_l) as im_l, Image.open(out_sf_p) as im_p:
+        assert im_l.getpixel((2, 90))[2] > 200
+        assert im_p.getpixel((2, 90))[0] < 140
+        assert im_p.getpixel((160, 90))[0] > 200
+
+    # crop / fill: BOTH landscape and portrait fill 100% edge-to-edge
+    for mode in ("crop", "fill"):
+        out_l = compose_photo_frame(
+            land_path, tmp_path / f"{mode}_l.png", width=320, height=180, portrait_mode=mode
+        )
+        out_p = compose_photo_frame(
+            port_path, tmp_path / f"{mode}_p.png", width=320, height=180, portrait_mode=mode
+        )
+        with Image.open(out_l) as im_l, Image.open(out_p) as im_p:
+            assert im_l.getpixel((2, 90))[2] > 200
+            assert im_p.getpixel((2, 90))[0] > 200
+
+    # pad: dark matte bars
+    out_pad = compose_photo_frame(
+        port_path, tmp_path / "pad_p.png", width=320, height=180, portrait_mode="pad"
+    )
+    with Image.open(out_pad) as im_p:
+        assert im_p.getpixel((2, 90)) == (14, 16, 20)

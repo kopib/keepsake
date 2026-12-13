@@ -29,7 +29,7 @@ from keepsake._image_io import ensure_heif_support, open_image
 from keepsake._logging import get_logger
 from keepsake._models import Manifest, PhotoRecord, TripChapter
 from keepsake._mosaic import render_mosaic_puzzle_finale, render_mosaic_zoom_reveal
-from keepsake._pacing import PacingPlan, PlannedClip, plan_video_pacing
+from keepsake._pacing import PacingPlan, PlannedClip, lock_cuts_to_beats, plan_video_pacing
 
 logger = get_logger(__name__)
 
@@ -184,6 +184,26 @@ def render_keepsake_video(
                 has_quote=has_quote,
                 has_finale=has_finale,
             )
+            if cfg.beat_sync and audio_timeline and audio_timeline.beat_times:
+                flat_clips: list[PlannedClip] = []
+                card_indices: set[int] = set()
+                for card_title, _, section_items in sections:
+                    if card_title and section_items:
+                        card_indices.add(len(flat_clips))
+                    flat_clips.extend(section_items)
+                card_step = max(
+                    0.1,
+                    cfg.title_card_sec - min(cfg.transition_sec, cfg.title_card_sec * 0.4),
+                )
+                lock_cuts_to_beats(
+                    flat_clips,
+                    audio_timeline.beat_times,
+                    fps=max(1, cfg.fps),
+                    min_d=max(0.15, cfg.min_clip_sec),
+                    max_d=max(cfg.min_clip_sec + 0.2, cfg.max_clip_sec * 1.25),
+                    card_indices=card_indices,
+                    card_step=card_step,
+                )
 
         jobs: list[_RenderJob] = []
         photo_idx = 0
@@ -306,6 +326,24 @@ def render_keepsake_video(
     )
 
 
+def _should_fill_crop(
+    src_w: int,
+    src_h: int,
+    dst_w: int,
+    dst_h: int,
+    portrait_mode: str,
+) -> bool:
+    """Return True if media should fill the frame edge-to-edge via center crop."""
+    if portrait_mode in {"crop", "fill"}:
+        return True
+    if portrait_mode == "smart_fill" and src_w > 0 and src_h > 0 and dst_w > 0 and dst_h > 0:
+        if src_w >= src_h:
+            src_ratio = src_w / src_h
+            dst_ratio = dst_w / dst_h
+            return max(src_ratio / dst_ratio, dst_ratio / src_ratio) <= 1.45
+    return False
+
+
 def compose_photo_frame(
     photo_path: str | Path,
     output_path: str | Path,
@@ -317,23 +355,20 @@ def compose_photo_frame(
     """Compose a photo onto a `width x height` frame without distortion."""
     out = Path(output_path)
     with open_image(photo_path, mode="RGB") as img:
-        if portrait_mode == "crop":
+        if _should_fill_crop(img.width, img.height, width, height, portrait_mode):
             canvas = ImageOps.fit(img, (width, height), method=Image.Resampling.LANCZOS)
         elif portrait_mode == "pad":
             canvas = Image.new("RGB", (width, height), (14, 16, 20))
             fg = ImageOps.contain(img, (width, height), method=Image.Resampling.LANCZOS)
             canvas.paste(fg, ((width - fg.width) // 2, (height - fg.height) // 2))
         else:
-            # Blurred atmospheric background + crisp centered foreground
+            # Blurred atmospheric background + crisp full-height centered foreground
             bg = ImageOps.fit(img, (width, height), method=Image.Resampling.BILINEAR)
             blur_radius = max(18, width // 55)
             bg = bg.filter(ImageFilter.GaussianBlur(radius=blur_radius))
             bg = ImageEnhance.Brightness(bg).enhance(0.45)
 
-            margin_ratio = 0.94 if (img.height > img.width) else 1.0
-            max_w = round(width * margin_ratio)
-            max_h = round(height * margin_ratio)
-            fg = ImageOps.contain(img, (max_w, max_h), method=Image.Resampling.LANCZOS)
+            fg = ImageOps.contain(img, (width, height), method=Image.Resampling.LANCZOS)
             bg.paste(fg, ((width - fg.width) // 2, (height - fg.height) // 2))
             canvas = bg
 
@@ -797,7 +832,10 @@ def _render_video_clip(
         cmd.extend(["-ss", f"{start_sec:.3f}"])
     cmd.extend(["-i", str(video_path), "-t", f"{target_dur:.4f}"])
 
-    if same_aspect or portrait_mode == "crop":
+    fill_crop = same_aspect or _should_fill_crop(
+        src_width, src_height, width, height, portrait_mode
+    )
+    if fill_crop:
         vf = (
             f"fps={fps},scale={width}:{height}:force_original_aspect_ratio=increase,"
             f"crop={width}:{height},setsar=1,format=yuv420p"
